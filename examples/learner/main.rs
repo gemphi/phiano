@@ -55,6 +55,7 @@
 mod counting;
 mod curriculum;
 mod epoch;
+mod proposal;
 mod saying;
 
 use counting::{name_of, not_a_word, rank, sentences};
@@ -69,7 +70,7 @@ fn main() {
     // The curriculum read back and the next instalment proposed (paper 28).
     // Before the corpus, since the proposer reads the record and nothing else.
     if a.iter().any(|x| x == "--propose") {
-        print!("{}", curriculum::propose(&curriculum::read()));
+        print!("{}", proposal::propose(&curriculum::read()));
         return;
     }
     let Some(path) = a.first().filter(|p| !p.starts_with("--")).cloned() else {
