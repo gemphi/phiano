@@ -18,6 +18,15 @@
 //! guide's). The proposal is a reading of the record, not a prediction: the
 //! engine follows the analysis it is given and anticipates nothing.
 //!
+//! **Since docs/245 the never-told accuracies are printed too**, both per
+//! instalment and as the top-1 rise of each lever's last application, and
+//! nothing is ranked by them. They are there because twice running they have
+//! disagreed with the perplexity on the very same sentences - docs/244 where
+//! every accuracy preferred the parent, docs/245 where every accuracy
+//! preferred the child - and a measure cannot be chosen between until both
+//! are in sight. Rows recorded before docs/245 show a dash unless a run's
+//! log kept the numbers and the backfill found them.
+//!
 //! The levers are named in `data/curriculum/lever.tsv`, each with the lever
 //! it is read as: a lever renamed when the learner took it over keeps one
 //! series under the new name (`forget` by flag is `stride`'s history since
@@ -33,7 +42,7 @@ use crate::curriculum::{took_off, Instalment, Measure};
 
 /// The record read back as a table, and the proposal.
 pub fn propose(all: &[Instalment]) -> String {
-    let mut out = String::from("| instalment | from | lever | text | guide × | top-1 | top-5 | never-told | gain | guide ppl | its gain | doc |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    let mut out = String::from("| instalment | from | lever | text | guide × | top-1 | top-5 | never-told | gain | its top-1 | its top-5 | top-1 gain | guide ppl | its gain | doc |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for i in all {
         let pct = |x: f64| match x.is_nan() {
             true => "—".to_string(),
@@ -45,9 +54,10 @@ pub fn propose(all: &[Instalment]) -> String {
         };
         let took = |on| took_off(i, all, on).map_or("—".to_string(), |g| format!("{g:+.1}"));
         out += &format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             i.name, i.from, i.lever, i.text, i.guide_times, pct(i.top1), pct(i.top5),
-            num(i.held), took(Measure::NeverTold), num(i.ppl), took(Measure::Guide), i.doc
+            num(i.held.ppl), took(Measure::NeverTold), pct(i.held.top1), pct(i.held.top5),
+            took(Measure::NeverToldTop1), num(i.ppl), took(Measure::Guide), i.doc
         );
     }
     // Each lever's last application and the one before it, a lever's series
@@ -72,27 +82,29 @@ pub fn propose(all: &[Instalment]) -> String {
     // never-told register is broken by the guide's test (docs/230): the lever
     // whose last pull moved both registers wins, not the first by name.
     ranked.sort_by(|a, b| {
-        tenths(b.1).cmp(&tenths(a.1)).then_with(|| tenths(beside(b.0, all)).cmp(&tenths(beside(a.0, all))))
+        let guide = |l| tenths(also(l, all, Measure::Guide));
+        tenths(b.1).cmp(&tenths(a.1)).then_with(|| guide(b.0).cmp(&guide(a.0)))
     });
-    out += "\n| lever | last gain (never-told) | the one before | the guide's test |\n|---|---|---|---|\n";
+    out += "\n| lever | last gain (never-told) | the one before | its top-1 gain | the guide's test |\n|---|---|---|---|---|\n";
     for (lever, last, before) in &ranked {
         out += &format!(
-            "| {lever} | {last:+.1} | {} | {} |\n",
+            "| {lever} | {last:+.1} | {} | {} | {} |\n",
             before.map_or("—".into(), |b| format!("{b:+.1}")),
-            signed(beside(lever, all))
+            signed(also(lever, all, Measure::NeverToldTop1)),
+            signed(also(lever, all, Measure::Guide))
         );
     }
     // A lever that moved the two registers against each other and lost on
     // the sum of them is not proposed (docs/237, 244).
     let (paid, robbed): (Vec<_>, Vec<_>) = ranked.iter().partition(|(l, g, _)| {
-        let h = beside(l, all);
+        let h = also(l, all, Measure::Guide);
         h.is_nan() || g + h > 0.0
     });
     for (l, g, _) in &robbed {
         out += &format!(
             "\nnot proposed: `{l}` moved the two registers against each other: the never-told one {}, the guide's {}.",
             signed(*g),
-            signed(beside(l, all))
+            signed(also(l, all, Measure::Guide))
         );
     }
     let Some((lever, last, before)) = paid.first().filter(|(_, g, _)| *g > 0.0) else {
@@ -107,7 +119,7 @@ pub fn propose(all: &[Instalment]) -> String {
     }
     let tied: Vec<&str> = paid.iter().skip(1).filter(|(_, g, _)| tenths(*g) == tenths(*last)).map(|(l, _, _)| *l).collect();
     if let Some(other) = tied.first() {
-        why += &format!(", level with `{other}` there and ahead of it on the guide's test ({} beside {})", signed(beside(lever, all)), signed(beside(other, all)));
+        why += &format!(", level with `{other}` there and ahead of it on the guide's test ({} beside {})", signed(also(lever, all, Measure::Guide)), signed(also(other, all, Measure::Guide)));
     }
     out += &format!("\nproposal: pull `{lever}` again, resuming `{newest}` — {why}.\n");
     out + &registers(all)
@@ -143,14 +155,15 @@ fn read_as(lever: &str) -> String {
         .unwrap_or_else(|| lever.to_string())
 }
 
-/// What a lever's last scored application took off the guide's test, the
-/// measure read beside the one levers are ranked by; NaN when neither it nor
-/// its parent was scored there.
-fn beside(lever: &str, all: &[Instalment]) -> f64 {
+/// What a lever's last scored application took off a register other than the
+/// one levers are ranked by - the guide's test, or the never-told top-1 the
+/// record has carried since docs/245; NaN when neither it nor its parent was
+/// scored there.
+fn also(lever: &str, all: &[Instalment], on: Measure) -> f64 {
     all.iter()
         .rev()
         .filter(|i| read_as(&i.lever) == lever)
-        .find_map(|i| took_off(i, all, Measure::Guide))
+        .find_map(|i| took_off(i, all, on))
         .unwrap_or(f64::NAN)
 }
 
@@ -172,10 +185,10 @@ fn registers(all: &[Instalment]) -> String {
 #[cfg(test)]
 mod tests {
     use super::propose;
-    use crate::curriculum::Instalment;
+    use crate::curriculum::{Held, Instalment};
 
     fn row(name: &str, from: &str, lever: &str, ppl: f64, held: f64) -> Instalment {
-        Instalment { name: name.into(), from: from.into(), lever: lever.into(), text: "-".into(), guide_times: 1, epochs: 8, top1: 20.0, top5: 40.0, ppl, doc: "0".into(), held }
+        Instalment { name: name.into(), from: from.into(), lever: lever.into(), text: "-".into(), guide_times: 1, epochs: 8, top1: 20.0, top5: 40.0, ppl, doc: "0".into(), held: Held { ppl: held, ..Held::none() } }
     }
 
     /// The change docs/244 made: the never-told register is the measure, so
@@ -238,5 +251,25 @@ mod tests {
         assert!(!out.contains("pull `reader`"), "{out}");
         assert!(!out.contains("pull `watch`"), "{out}");
         assert!(out.contains("proposal: pull `text+guide` again"), "{out}");
+    }
+
+    /// docs/245: the never-told top-1 is printed as a rise, so a lever that
+    /// lost perplexity and gained accuracy shows both - and is still ranked
+    /// and proposed on the perplexity alone, the decision being open.
+    #[test]
+    fn the_never_told_top1_is_shown_as_a_rise_and_nothing_is_ranked_by_it() {
+        let top1 = |mut i: Instalment, t: f64| {
+            i.held.top1 = t;
+            i
+        };
+        let all = vec![
+            top1(row("a", "-", "guide", 80.0, 100.0), 24.0),
+            top1(row("b", "a", "text+guide", 79.0, 99.0), 24.2),
+            top1(row("c", "b", "widen", 73.4, 104.0), 24.7),
+        ];
+        let out = propose(&all);
+        assert!(out.contains("| widen | -5.0 | — | +0.5 | +5.6 |"), "widen's rise is shown beside its loss: {out}");
+        assert!(out.contains("| text+guide | +1.0 | — | +0.2 | +1.0 |"), "{out}");
+        assert!(out.contains("proposal: pull `text+guide` again"), "ranked on the perplexity still: {out}");
     }
 }

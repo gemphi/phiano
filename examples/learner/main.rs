@@ -246,12 +246,12 @@ fn main() {
     // Held-out sentences of another register (docs/217): the same learner,
     // scored on text it was never told, to tell English learned from the
     // guide learned. The guide's test row above is the bar; these are beside it.
-    let mut held = f64::NAN;
+    let mut held = curriculum::Held::none();
     for extra in flag("--test-more").iter().flat_map(|m| m.split(',')).filter(|m| !m.is_empty()) {
         let more = sentences(extra);
         let r = best.measure(&more);
-        if held.is_nan() {
-            held = r.perplexity();
+        if held.ppl.is_nan() {
+            held = curriculum::Held { ppl: r.perplexity(), top1: r.top1(), top5: r.top5() };
         }
         let name = name_of(extra);
         rows.push(row(&format!("the learner, on {name} ({} sentences, never told)", more.len()), &r, Some(r.perplexity())));
